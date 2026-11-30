@@ -594,7 +594,7 @@ DEFAULT_MODEL = (
 )
 DEFAULT_LANGUAGE_HINT = os.getenv("OPENAI_LANGUAGE_HINT") or "cs"
 
-REASONING_EFFORT_VALUES = {"low", "medium", "high"}
+REASONING_EFFORT_VALUES = {"none", "low", "medium", "high"}
 FALLBACK_REASONING_PREFIXES = ("openai/gpt-5", "openai/o1", "openai/o3", "openai/o4", "gpt-5", "o1", "o3", "o4")
 # Backwards compatibility for modules importing REASONING_PREFIXES directly.
 REASONING_PREFIXES = FALLBACK_REASONING_PREFIXES
@@ -907,10 +907,19 @@ def _get_client(provider_name: str) -> OpenAI:
     api_key = _require_api_key(provider_config)
     client_kwargs: Dict[str, Any] = {"api_key": api_key}
     api_base = provider_config.get("api_base")
+    # Adresa z prostředí má přednost (AI proxy: jiná instalace lokálně, v Trineře, v MZK).
+    api_base_env = str(provider_config.get("api_base_env") or "").strip()
+    if api_base_env and os.getenv(api_base_env):
+        api_base = os.getenv(api_base_env)
     if isinstance(api_base, str) and api_base.strip():
         client_kwargs["base_url"] = api_base.strip()
-    headers = provider_config.get("default_headers")
-    if isinstance(headers, dict) and headers:
+    headers = dict(provider_config.get("default_headers") or {})
+    # AI proxy přihlašuje servery hlavičkou "Authorization: SharedKey <klíč>", ne "Bearer".
+    # Knihovna openai posílá Bearer z api_key; vlastní hlavička ji přebije.
+    auth_scheme = str(provider_config.get("auth_scheme") or "").strip()
+    if auth_scheme:
+        headers["Authorization"] = f"{auth_scheme} {api_key}"
+    if headers:
         client_kwargs["default_headers"] = headers
     client = OpenAI(**client_kwargs)
     _clients[normalized] = client
@@ -1582,10 +1591,16 @@ def run_agent(agent: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
                     1.0,
                     effective_settings.get("top_p", 1.0),
                 )
+            # Parametry podle API poskytovatele: OpenAI (i přes AI proxy) chce reasoning_effort
+            # a max_completion_tokens, OpenRouter reasoning {effort} a max_tokens.
+            openai_style = str(provider_config.get("chat_style") or "").strip().lower() == "openai"
             if max_output_tokens is not None:
-                chat_kwargs["max_tokens"] = int(max_output_tokens)
+                chat_kwargs["max_completion_tokens" if openai_style else "max_tokens"] = int(max_output_tokens)
             if supports_reasoning:
-                chat_kwargs["reasoning"] = {"effort": normalized_reasoning_effort}
+                if openai_style:
+                    chat_kwargs["reasoning_effort"] = normalized_reasoning_effort
+                else:
+                    chat_kwargs["reasoning"] = {"effort": normalized_reasoning_effort}
                 agent["reasoning_effort"] = normalized_reasoning_effort
             print("\n=== [AgentDebug] Chat Completions Request ===")
             print(f"Provider: {provider_name}")
@@ -1596,8 +1611,12 @@ def run_agent(agent: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
                 print(f"Top P: {chat_kwargs['top_p']}")
             if "reasoning" in chat_kwargs:
                 print(f"Reasoning effort: {chat_kwargs['reasoning'].get('effort')}")
+            if "reasoning_effort" in chat_kwargs:
+                print(f"Reasoning effort: {chat_kwargs['reasoning_effort']}")
             if "max_tokens" in chat_kwargs:
                 print(f"Max tokens: {chat_kwargs['max_tokens']}")
+            if "max_completion_tokens" in chat_kwargs:
+                print(f"Max completion tokens: {chat_kwargs['max_completion_tokens']}")
             print("--- Prompt ---")
             print(f"[system] {prompt}")
             print(f"[user] {chat_kwargs['messages'][1].get('content')}")
