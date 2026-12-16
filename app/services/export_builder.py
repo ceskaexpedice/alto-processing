@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from bs4 import BeautifulSoup, Tag
 
+from .epub_check import run_epubcheck
 from .xhtml_safety import plain_text_paragraphs, sanitize_soup, xml_error
 from ebooklib import epub
 
@@ -1078,6 +1079,7 @@ class ExportBuilder:
         os.close(fd)
         epub.write_epub(path, book)
         self._assert_valid_xhtml(path)
+        run_epubcheck(path)
         return path
 
     def _llm_summary(self) -> Optional[Dict[str, Any]]:

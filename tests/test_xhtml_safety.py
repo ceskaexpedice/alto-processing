@@ -118,5 +118,20 @@ class EpubValidityTest(unittest.TestCase):
         self.assertNotIn("conformsTo", opf)  # EPUB/a deklarovat až s validací EPUB/a
 
 
+class EpubCheckTest(unittest.TestCase):
+    def test_broken_epub_is_rejected(self):
+        from app.services import epub_check
+        if not epub_check._available():
+            self.skipTest("EPUBCheck není k dispozici (spouštět v obrazu)")
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".epub")
+        os.close(fd)
+        with zipfile.ZipFile(path, "w") as archive:  # chybí mimetype, container.xml i OPF
+            archive.writestr("EPUB/chap_1.xhtml", "<html><body><h1><v'>x</v'></h1></body></html>")
+        with self.assertRaises(epub_check.EpubCheckError):
+            epub_check.run_epubcheck(path)
+        self.assertFalse(os.path.exists(path))  # neplatný soubor se nevydá
+
+
 if __name__ == "__main__":
     unittest.main()
