@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     auth_cookie_name: str = "alto_auth"
     auth_cookie_max_age_seconds: int = 60 * 60 * 24 * 30  # 30 dní
     auth_cookie_secure: bool = False
+    # Odkaz na zdrojový dokument v metadatech EPUBu (dc:source), {pid} = uuid:…
+    source_url_template: str = "https://ceskadigitalniknihovna.cz/uuid/{pid}"
 
     class Config:
         env_prefix = "ALTO_WEB_"

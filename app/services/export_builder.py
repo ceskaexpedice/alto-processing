@@ -6,12 +6,17 @@ import json
 import os
 import re
 import tempfile
+from datetime import datetime, timezone
+import zipfile
 import uuid
 from dataclasses import dataclass, field
 from html import escape
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from bs4 import BeautifulSoup, Tag
+
+from .epub_check import run_epubcheck
+from .xhtml_safety import plain_text_paragraphs, sanitize_soup, xml_error
 from ebooklib import epub
 
 from ..core.agent_runner import AgentRunnerError, run_agent as run_agent_via_responses
@@ -491,6 +496,10 @@ class ExportBuilder:
             self._log_debug(f"Stránka {plan.uuid} nemá žádný HTML obsah – ignoruji ji.")
             return None
         wrapper = BeautifulSoup(f"<div>{normalized}</div>", "html.parser").div
+        if wrapper is not None:
+            replaced = sanitize_soup(wrapper)
+            if replaced:
+                logger.info("Stránka %s: %d značek z OCR šumu převedeno na text", plan.uuid, replaced)
         blocks: List[str] = []
         snippets: List[Snippet] = []
         omit_small = bool(self.params.omit_small_text)
@@ -981,6 +990,7 @@ class ExportBuilder:
 
     def _build_epub(self, html_document: str) -> str:
         soup = BeautifulSoup(html_document or "", "html.parser")
+        sanitize_soup(soup)
         body = soup.body or soup
         chapters: List[tuple[str, List[str]]] = []
         current_title: Optional[str] = None
@@ -996,16 +1006,19 @@ class ExportBuilder:
         book.set_title(self.params.book_title or "Export")
         book.set_language((self.params.language_hint or "cs")[:5])
         identifier = self.params.book_uuid or self.params.current_page_uuid or uuid.uuid4().hex
-        book.set_identifier(identifier)
+        if identifier and not identifier.startswith("uuid:") and identifier == self.params.book_uuid:
+            identifier = f"uuid:{identifier}"
+        book.set_identifier(identifier)  # stejné id dostane i toc.ncx (dtb:uid)
         if self.params.authors:
             self._epub_log(f"EPUB authors: {', '.join(self.params.authors)}")
-        for author in self.params.authors or []:
-            book.add_author(author)
-            book.add_metadata("DC", "creator", author)
+        for author in dict.fromkeys(self.params.authors or []):
+            book.add_author(author)  # jeden dc:creator na autora
 
+        self._add_bibliographic_metadata(book)
         self._attach_cover(book)
         allowed_tags = {"h1", "h2", "h3", "p", "blockquote", "small", "div", "note", "figure", "img"}
         self._process_illustrations(soup, book)
+        self._add_accessibility_metadata(book, image_count=len(soup.find_all("img")))
         for element in body.find_all(allowed_tags, recursive=True):
             tag_name = (element.name or "").lower()
             # Přeskočit obrázek, který je uvnitř figure, aby nevznikly duplikáty
@@ -1043,7 +1056,14 @@ class ExportBuilder:
             )
             content = "\n".join(parts)
             chapter.set_content(f"<html><head><meta charset='utf-8'></head><body>{content}</body></html>")
-            book.add_item(chapter)
+            book.add_item(chapter)  # get_content() potřebuje šablonu knihy
+            error = xml_error(chapter.get_content())
+            if error:
+                # Neplatný soubor do EPUBu nepustíme: kapitola zůstane jen jako prostý text.
+                logger.warning("Kapitola %s není platné XHTML (%s), ukládám ji jako prostý text", chapter.file_name, error)
+                chapter.set_content(
+                    f"<html><head><meta charset='utf-8'></head><body>{plain_text_paragraphs(content)}</body></html>"
+                )
             epub_chapters.append(chapter)
 
         if epub_chapters:
@@ -1058,7 +1078,79 @@ class ExportBuilder:
         fd, path = tempfile.mkstemp(prefix="alto_export_", suffix=".epub")
         os.close(fd)
         epub.write_epub(path, book)
+        self._assert_valid_xhtml(path)
+        run_epubcheck(path)
         return path
+
+    def _llm_summary(self) -> Optional[Dict[str, Any]]:
+        if not self.params.llm_agent:
+            return None
+        config = self._prepare_agent_config(self.params.llm_agent) or {}
+        return {"model": config.get("model"), "page_filter": bool(config.get("page_filter"))}
+
+    def _add_bibliographic_metadata(self, book: epub.EpubBook) -> None:
+        """Metadata podle ceskaexpedice/alto-processing#2: MODS, odkaz na zdroj, provenience."""
+        meta = getattr(self.params, "metadata", None) or {}
+        if meta.get("ccnb"):
+            book.add_metadata("DC", "identifier", meta["ccnb"], {"id": "ccnb"})
+        if meta.get("source_url"):
+            book.add_metadata("DC", "source", meta["source_url"])
+        if meta.get("publisher"):
+            book.add_metadata("DC", "publisher", meta["publisher"])
+        if meta.get("date"):
+            book.add_metadata("DC", "date", meta["date"])
+        if meta.get("rights"):
+            book.add_metadata("DC", "rights", meta["rights"])
+        created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        book.add_metadata(None, "meta", created, {"property": "dcterms:created"})
+        provenance = "Automaticky vygenerováno z ALTO textu službou alto-processing."
+        llm = self._llm_summary()
+        if llm:
+            provenance += f" Text opraven jazykovým modelem {llm.get('model') or ''}".rstrip() + " bez ruční kontroly."
+            if llm.get("page_filter"):
+                provenance += " Strany bez textu díla vynechány."
+        book.add_metadata(None, "meta", provenance, {"property": "dcterms:provenance"})
+
+    def _add_accessibility_metadata(self, book: epub.EpubBook, image_count: int) -> None:
+        """Přístupnost podle ISO/IEC 23761 (EPUB Accessibility 1.0); musí odpovídat skutečnému výstupu."""
+        def meta(prop: str, value: str) -> None:
+            book.add_metadata(None, "meta", value, {"property": f"schema:{prop}"})
+
+        meta("accessMode", "textual")
+        if image_count:
+            meta("accessMode", "visual")
+        meta("accessModeSufficient", "textual,visual" if image_count else "textual")
+        # Obrázky mají jen obecný alt, nadpisy jsou odvozené algoritmem a chybí seznam stran,
+        # takže žádnou z vlastností (alternativeText, structuralNavigation, …) uvést nelze.
+        meta("accessibilityFeature", "none")
+        meta("accessibilityHazard", "none")
+        llm = self._llm_summary()
+        if llm:
+            summary = ("Automaticky generovaný přepis z OCR, opravený jazykovým modelem bez ruční kontroly. "
+                       "Text může obsahovat chyby rozpoznávání i chybné opravy.")
+            if llm.get("page_filter"):
+                summary += " Strany bez textu díla (prázdné strany, razítka, katalogy) byly vynechány."
+        else:
+            summary = "Automaticky generovaný přepis z OCR bez ruční korektury. Text obsahuje chyby rozpoznávání."
+        summary += (" Nadpisy a rozdělení do kapitol jsou odvozeny algoritmem a nemusí odpovídat struktuře knihy,"
+                    " obsah může obsahovat položky vzniklé z OCR šumu.")
+        if image_count:
+            noun = "obrázek má" if image_count == 1 else ("obrázky mají" if image_count < 5 else "obrázků má")
+            summary += f" {'Všech ' if image_count >= 5 else ''}{image_count} {noun} jen obecný alternativní text „Ilustrace“."
+        summary += " Chybí seznam stran."
+        meta("accessibilitySummary", summary)
+
+    @staticmethod
+    def _assert_valid_xhtml(path: str) -> None:
+        """Každý (X)HTML/XML soubor v EPUBu musí být platné XML, jinak export selže."""
+        with zipfile.ZipFile(path) as archive:
+            for name in archive.namelist():
+                if not name.lower().endswith((".xhtml", ".html", ".opf", ".ncx", ".xml")):
+                    continue
+                error = xml_error(archive.read(name))
+                if error:
+                    os.remove(path)
+                    raise RuntimeError(f"EPUB obsahuje neplatné XML ({name}: {error})")
 
     def _parse_agent_document(self, text: str) -> Optional[Dict[str, Any]]:
         trimmed = text.strip()
