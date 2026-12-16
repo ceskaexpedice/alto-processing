@@ -52,6 +52,8 @@ class ExportJobParams:
     language_hint: str = "cs"
     omit_small_text: bool = False
     omit_note_text: bool = False
+    # Bibliografická metadata pro EPUB (vydavatel, datum, ČNB, práva, odkaz na zdroj)
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

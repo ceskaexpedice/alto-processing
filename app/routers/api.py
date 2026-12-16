@@ -25,6 +25,9 @@ from ..core.comparison_legacy import (
     simulate_typescript_processing,
     write_agent_file,
 )
+import logging
+
+from ..config import get_settings
 from ..core.main_processor import AltoProcessor, DEFAULT_API_BASES
 from ..core.export_jobs import ExportJobParams, ExportJobState, get_export_manager
 from ..services.export_builder import run_export_job
@@ -89,6 +92,58 @@ class DownloadRequest(BaseModel):
     api_base: Optional[str] = Field(None, alias="apiBase")
     language_hint: str = Field("cs", alias="languageHint")
     ignore_images: bool = Field(False, alias="ignoreImages")
+
+
+log = logging.getLogger(__name__)
+
+
+def _mods_value(mods: list[dict[str, Any]], label: str) -> Optional[str]:
+    for entry in mods or []:
+        if (entry.get("label") or "").strip() == label and (entry.get("value") or "").strip():
+            return entry["value"].strip()
+    return None
+
+
+def _ccnb(mods: list[dict[str, Any]]) -> Optional[str]:
+    for part in (_mods_value(mods, "Identifikátory") or "").split(";"):
+        key, _, value = part.partition(":")
+        if key.strip().lower() == "ccnb" and value.strip():
+            return value.strip()
+    return None
+
+
+def _accessibility(processor: AltoProcessor, api_base: Optional[str], pid: str) -> Optional[str]:
+    """Údaj o přístupnosti dokumentu v Krameriu (public/private) pro dc:rights."""
+    if not api_base:
+        return None
+    try:
+        response = processor.session.get(
+            f"{api_base.rstrip('/')}/search",
+            params={"q": f'pid:"{pid}"', "fl": "accessibility", "wt": "json"},
+            timeout=15,
+        )
+        response.raise_for_status()
+        docs = response.json().get("response", {}).get("docs") or []
+        value = str(docs[0].get("accessibility") or "").strip() if docs else ""
+        return value or None
+    except Exception as exc:  # noqa: BLE001 – metadata navíc nesmí zastavit export
+        log.warning("Nepodařilo se zjistit přístupnost %s: %s", pid, exc)
+        return None
+
+
+def _book_metadata(processor: AltoProcessor, context: dict[str, Any], api_base: Optional[str]) -> dict[str, Any]:
+    mods = context.get("mods") or []
+    raw = processor._strip_uuid_prefix(context.get("book_uuid") or "")  # type: ignore[attr-defined]
+    pid = f"uuid:{raw}" if raw else ""
+    template = get_settings().source_url_template
+    return {
+        "pid": pid,
+        "publisher": _mods_value(mods, "Vydavatel"),
+        "date": _mods_value(mods, "Datum vydání"),
+        "ccnb": _ccnb(mods),
+        "rights": _accessibility(processor, api_base, pid) if pid else None,
+        "source_url": template.format(pid=pid) if pid and template else None,
+    }
 
 
 def _select_cover_uuid(pages: list[dict[str, Any]]) -> Optional[str]:
@@ -189,6 +244,7 @@ def start_download(payload: DownloadRequest) -> JSONResponse:
         language_hint=payload.language_hint or "cs",
         omit_small_text=bool(payload.drop_small),
         omit_note_text=True,
+        metadata=_book_metadata(processor, context, context.get("api_base") or payload.api_base) if fmt == "epub" else {},
     )
 
     manager = get_export_manager()
