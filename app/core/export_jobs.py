@@ -18,6 +18,19 @@ class ExportJobState(str, Enum):
     aborted = "aborted"
 
 
+TERMINAL_JOB_STATES = frozenset(
+    {ExportJobState.completed, ExportJobState.failed, ExportJobState.aborted}
+)
+
+# Kolik jobů si nanejvýš držíme v paměti. Výsledné soubory leží v systémovém
+# tempu, takže při běžném provozu strop nikdy nedosáhneme a restart je uklidí.
+MAX_STORED_JOBS = 50
+
+# Job mladší než tohle se nemaže ani při překročení stropu – hotový export
+# nesmí zmizet dřív, než si ho uživatel stihne stáhnout.
+MIN_EVICTION_AGE_SECONDS = 900.0
+
+
 @dataclass
 class ExportJobParams:
     source: str
@@ -39,6 +52,8 @@ class ExportJobParams:
     language_hint: str = "cs"
     omit_small_text: bool = False
     omit_note_text: bool = False
+    # Bibliografická metadata pro EPUB (vydavatel, datum, ČNB, práva, odkaz na zdroj)
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -114,7 +129,36 @@ class ExportJobManager:
                 pass
         job.result_path = None
 
+    def _evict_finished_jobs(self) -> None:
+        """Uvolní nejstarší dokončené joby, když je jich uložených moc.
+
+        Maže jen joby v terminálním stavu: odstranit běžící job by znamenalo
+        osiřelý soubor v tempu, protože jeho vlákno do něj teprve zapisuje a do
+        slovníku se už nedívá. Joby mladší než ``MIN_EVICTION_AGE_SECONDS``
+        zůstávají i nad stropem, aby dávka čerstvých exportů nesmazala výsledek,
+        který si uživatel ještě nestáhl – v takovém případě strop dočasně
+        přetečeme.
+        """
+        with self._lock:
+            if len(self._jobs) <= MAX_STORED_JOBS:
+                return
+            excess = len(self._jobs) - MAX_STORED_JOBS
+            now = time.time()
+            victims: List[ExportJob] = []
+            # _jobs drží pořadí vkládání, takže jdeme od nejstaršího.
+            for job_id, job in list(self._jobs.items()):
+                if len(victims) >= excess:
+                    break
+                if job.state not in TERMINAL_JOB_STATES:
+                    continue
+                if now - job.created_at < MIN_EVICTION_AGE_SECONDS:
+                    continue
+                victims.append(self._jobs.pop(job_id))
+        for job in victims:
+            self._cleanup_file(job)
+
     def create_job(self, params: ExportJobParams, runner) -> ExportJob:
+        self._evict_finished_jobs()
         job_id = uuid.uuid4().hex
         job = ExportJob(id=job_id, params=params)
         with self._lock:

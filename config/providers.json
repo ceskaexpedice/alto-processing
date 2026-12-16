@@ -20,6 +20,19 @@
       "api_key_env": "CERIT_API_KEY",
       "supports_responses": false,
       "supports_chat": true
+    },
+    {
+      "name": "ai-proxy",
+      "api_base": "https://ai-proxy.trinera-apps.mzk.cz/api/openai",
+      "api_base_env": "AI_PROXY_BASE_URL",
+      "api_key_env": "AI_PROXY_SHARED_KEY",
+      "auth_scheme": "SharedKey",
+      "chat_style": "openai",
+      "default_headers": {
+        "X-Tai-Project": "alto-processing"
+      },
+      "supports_responses": false,
+      "supports_chat": true
     }
   ]
 }

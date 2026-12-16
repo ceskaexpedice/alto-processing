@@ -1651,6 +1651,11 @@ class AltoProcessor:
             publication_segments = [segment for segment in [place, publisher, date_issued] if segment]
             if publication_segments:
                 add_entry("Publikační údaje", ', '.join(publication_segments))
+            # Samostatně pro metadata EPUBu (dc:publisher, dc:date), jen první výskyt.
+            if publisher and not any(item["label"] == "Vydavatel" for item in metadata):
+                add_entry("Vydavatel", publisher)
+            if date_issued and not any(item["label"] == "Datum vydání" for item in metadata):
+                add_entry("Datum vydání", date_issued)
 
         languages = []
         for language in record.findall('mods:language/mods:languageTerm', ns):
@@ -3975,6 +3980,10 @@ class AltoProcessor:
             style_attr = ''
             if block.get('centered'):
                 style_attr = ' style="text-align: center;"'
+
+            # Text z OCR je prostý text: znaky < > & se musí escapovat, jinak se šum jako "<v'>"
+            # stane značkou a EPUB přestane být platné XML (ceskaexpedice/alto-processing#1).
+            text = html.escape(text, quote=False)
 
             # Generuj pouze jeden element na blok: buď <small>, nebo tag bloku
             if block['tag'] == 'small':
